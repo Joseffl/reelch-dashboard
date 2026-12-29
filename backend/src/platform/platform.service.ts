@@ -13,12 +13,11 @@ import type { AuthenticatedUser } from '../auth/auth.types.js';
 import { R2StorageService } from '../storage/r2-storage.service.js';
 import { PaystackService, type PaystackVerification } from './paystack.service.js';
 import { SocialVerificationService } from './social-verification.service.js';
-import { PaypalService, type FundingVerification } from './paypal.service.js';
 import { AiOutputError, AiService } from '../ai/ai.service.js';
 import { JobsService } from '../jobs/jobs.service.js';
 import { imageFingerprint, isNearDuplicate } from './evidence-fingerprint.js';
 import { decideProof, proofAssessmentSchema, proofReviewPrompt, proofReviewSystemPrompt, FIRST_PROOF_WINDOW_HOURS, firstProofDeadline, RESUBMIT_WINDOW_HOURS, resubmitDeadline, riskScore, sanitizeAssessment, type AiProofAssessment } from './proof-review.js';
-import { campaignCountry, campaignLocationAllows, campaignLocations } from './campaign-location.js';
+import { CAMPAIGN_COUNTRY, campaignLocationAllows, campaignLocations } from './campaign-location.js';
 import { summarizeAnalytics } from './analytics.js';
 import { TiktokApiError, TiktokService, TIKTOK_SCOPES } from './tiktok.service.js';
 import { createOAuthState, open as openSealed, readOAuthState, seal } from './token-crypto.js';
@@ -27,7 +26,9 @@ import { assistantContext, assistantPrompt, assistantSchema, assistantSystemProm
 type CreateCampaign = { title: string; description: string; unitPriceKobo: number; targetQuantity: number; targeting?: Record<string, unknown>; destinationUrl: string; conversionType?: string; startsAt?: string; endsAt?: string };
 const campaignCategories = new Set(['Beauty', 'Business', 'Education', 'Entertainment', 'Fashion', 'Finance', 'Fitness', 'Food', 'Gaming', 'Lifestyle', 'Music', 'Sports', 'Technology', 'Travel']);
 
-const formatMinor = (minor: number, currency: string) => new Intl.NumberFormat('en-US', { style: 'currency', currency }).format(minor / 100);
+// Reelch runs in Nigeria: every campaign, wallet and payout is in naira and settles through Paystack.
+const CURRENCY = 'NGN';
+const MINIMUM_WITHDRAWAL_KOBO = 100_000;
 
 @Injectable()
 export class PlatformService {
@@ -35,18 +36,7 @@ export class PlatformService {
   // Per-instance limit on assistant questions, so one account cannot run up AI costs.
   private readonly assistantCalls = new Map<string, number[]>();
 
-  constructor(@Inject(DatabaseService) private readonly database: DatabaseService, @Inject(R2StorageService) private readonly storage: R2StorageService, @Inject(PaystackService) private readonly paystack: PaystackService, @Inject(SocialVerificationService) private readonly socialVerification: SocialVerificationService, @Inject(PaypalService) private readonly paypal: PaypalService, @Inject(AiService) private readonly ai: AiService, @Inject(JobsService) private readonly jobs: JobsService, @Inject(TiktokService) private readonly tiktok: TiktokService) {}
-
-  // PayPal cannot settle NGN, so the campaign currency decides the payment rail.
-  platformCurrency() {
-    return (process.env.PAYMENT_PROVIDER?.trim().toLowerCase() || 'paypal') === 'paystack' ? 'NGN' : (process.env.PAYPAL_CURRENCY?.trim().toUpperCase() || 'USD');
-  }
-  private providerFor(currency: string) { return currency === 'NGN' ? 'paystack' : 'paypal'; }
-
-  publicConfig() {
-    const currency = this.platformCurrency();
-    return { paymentProvider: this.providerFor(currency), currency, aiVerification: this.ai.configured };
-  }
+  constructor(@Inject(DatabaseService) private readonly database: DatabaseService, @Inject(R2StorageService) private readonly storage: R2StorageService, @Inject(PaystackService) private readonly paystack: PaystackService, @Inject(SocialVerificationService) private readonly socialVerification: SocialVerificationService, @Inject(AiService) private readonly ai: AiService, @Inject(JobsService) private readonly jobs: JobsService, @Inject(TiktokService) private readonly tiktok: TiktokService) {}
 
   async administrators(user: AuthenticatedUser) {
     await this.requireSuperAdmin(user.id);
@@ -158,7 +148,7 @@ export class PlatformService {
 
   async createCampaign(user: AuthenticatedUser, input: CreateCampaign) {
     if (!input.title?.trim() || !input.description?.trim() || !Number.isInteger(input.unitPriceKobo) || input.unitPriceKobo < 100 || !Number.isInteger(input.targetQuantity) || input.targetQuantity < 1) {
-      throw new BadRequestException('Title, description, positive target, and unit price of at least 1.00 are required');
+      throw new BadRequestException('Title, description, positive target, and unit price of at least ₦1 are required');
     }
     try { new URL(input.destinationUrl); } catch { throw new BadRequestException('A valid destinationUrl is required'); }
     this.validateCampaignTargeting(input.targeting);
@@ -166,11 +156,11 @@ export class PlatformService {
     const business = await this.businessFor(user.id);
     if (business.verificationStatus !== 'approved') throw new ForbiddenException('Business verification is required');
     const [campaign] = await this.database.db.insert(campaigns).values({
-      businessId: business.id, title: input.title.trim(), description: input.description.trim(), currency: this.platformCurrency(),
+      businessId: business.id, title: input.title.trim(), description: input.description.trim(), currency: CURRENCY,
       conversionType: input.conversionType?.trim() || 'visibility', objective: 'visibility',
       unitPriceKobo: input.unitPriceKobo, targetQuantity: input.targetQuantity,
       budgetKobo: input.unitPriceKobo * input.targetQuantity,
-      targeting: { ...input.targeting, country: campaignCountry(input.targeting?.location), objective: 'visibility', destinationUrl: input.destinationUrl },
+      targeting: { ...input.targeting, country: CAMPAIGN_COUNTRY, objective: 'visibility', destinationUrl: input.destinationUrl },
       startsAt: input.startsAt ? new Date(input.startsAt) : undefined, endsAt: input.endsAt ? new Date(input.endsAt) : undefined,
     }).returning();
     await this.audit(user, 'campaign.created', 'campaign', campaign.id);
@@ -199,7 +189,7 @@ export class PlatformService {
   }
 
   private async analyticsFor(businessId: string) {
-    const currency = this.platformCurrency();
+    const currency = CURRENCY;
     const rows = await this.database.db.select({ campaign: campaigns, reservation: campaignReservations }).from(campaigns)
       .leftJoin(campaignReservations, eq(campaignReservations.campaignId, campaigns.id))
       .where(and(eq(campaigns.businessId, businessId), eq(campaigns.currency, currency), inArray(campaigns.status, ['live', 'paused', 'completed'])));
@@ -253,16 +243,11 @@ export class PlatformService {
   }
 
   // Ends a live campaign and returns whatever was not spent. The ledger and status change commit first,
-  // so no proof can be paid from money already on its way back. A failed PayPal call can then be retried.
+  // so no proof can be paid from money that is already back in the business wallet.
   async closeCampaign(user: AuthenticatedUser, campaignId: string) {
     const campaign = await this.ownedCampaign(user.id, campaignId);
-    if (campaign.status === 'completed') {
-      const reservation = await this.database.db.query.campaignReservations.findFirst({ where: eq(campaignReservations.campaignId, campaignId) });
-      if (reservation?.refundDestination === 'paypal' && reservation.refundStatus !== 'completed') return this.sendCampaignRefund(campaignId);
-    }
     if (campaign.status !== 'live') throw new ConflictException('Only live campaigns can be ended');
     const business = await this.businessFor(user.id);
-    const funding = await this.fundingCapture(campaignId);
     const remaining = await this.database.db.transaction(async (tx) => {
       const current = await tx.query.campaigns.findFirst({ where: eq(campaigns.id, campaignId) });
       const reservation = await tx.query.campaignReservations.findFirst({ where: eq(campaignReservations.campaignId, campaignId) });
@@ -271,11 +256,10 @@ export class PlatformService {
         .where(and(eq(campaignPromoters.campaignId, campaignId), inArray(proofSubmissions.status, ['submitted', 'under_review'])));
       if (Number(pending?.total ?? 0) > 0) throw new ConflictException(`${pending.total} submitted proof${pending.total === 1 ? ' is' : 's are'} still being reviewed. You can end the campaign once they are decided.`);
       const unspent = reservation.amountKobo - reservation.consumedKobo - reservation.releasedKobo;
-      const destination = funding ? 'paypal' : 'wallet';
-      await tx.update(campaignReservations).set({ releasedKobo: sql`${campaignReservations.releasedKobo} + ${unspent}`, refundStatus: unspent <= 0 ? 'none' : funding ? 'pending' : 'completed', refundDestination: unspent > 0 ? destination : null, updatedAt: new Date() }).where(eq(campaignReservations.id, reservation.id));
+      await tx.update(campaignReservations).set({ releasedKobo: sql`${campaignReservations.releasedKobo} + ${unspent}`, refundStatus: unspent > 0 ? 'completed' : 'none', refundDestination: unspent > 0 ? 'wallet' : null, updatedAt: new Date() }).where(eq(campaignReservations.id, reservation.id));
       if (unspent > 0) {
-        const target = await this.walletFor(tx, funding ? 'payment_clearing' : 'business', business.id, campaign.currency);
-        const [ledger] = await tx.insert(ledgerTransactions).values({ type: 'campaign_refund', reference: campaignId, idempotencyKey: `campaign-close:${campaignId}`, metadata: { destination } }).returning();
+        const target = await this.walletFor(tx, 'business', business.id, campaign.currency);
+        const [ledger] = await tx.insert(ledgerTransactions).values({ type: 'campaign_refund', reference: campaignId, idempotencyKey: `campaign-close:${campaignId}`, metadata: { destination: 'wallet' } }).returning();
         await tx.insert(ledgerEntries).values([
           { transactionId: ledger.id, walletId: reservation.walletId, direction: 'debit', amountKobo: unspent, currency: campaign.currency },
           { transactionId: ledger.id, walletId: target.id, direction: 'credit', amountKobo: unspent, currency: campaign.currency },
@@ -289,35 +273,6 @@ export class PlatformService {
     const open = await this.database.db.select({ userId: promoters.userId }).from(campaignPromoters).innerJoin(promoters, eq(campaignPromoters.promoterId, promoters.id))
       .where(and(eq(campaignPromoters.campaignId, campaignId), inArray(campaignPromoters.status, ['accepted', 'active']), eq(campaignPromoters.verifiedResults, 0)));
     for (const slot of open) await this.notify(slot.userId, 'campaign_closed', 'Campaign ended', `${campaign.title} has ended and is no longer accepting proof.`, { campaignId });
-    return funding && remaining > 0 ? this.sendCampaignRefund(campaignId) : this.campaign(campaignId);
-  }
-
-  private async fundingCapture(campaignId: string) {
-    const attempt = await this.database.db.query.paymentAttempts.findFirst({ where: and(eq(paymentAttempts.campaignId, campaignId), eq(paymentAttempts.provider, 'paypal'), eq(paymentAttempts.status, 'success')) });
-    const order = attempt?.providerResponse as { purchase_units?: Array<{ payments?: { captures?: Array<{ id: string }> } }> } | null | undefined;
-    return order?.purchase_units?.[0]?.payments?.captures?.[0]?.id;
-  }
-
-  private async sendCampaignRefund(campaignId: string) {
-    const campaign = await this.campaign(campaignId);
-    const reservation = await this.database.db.query.campaignReservations.findFirst({ where: eq(campaignReservations.campaignId, campaignId) });
-    const captureId = await this.fundingCapture(campaignId);
-    if (!reservation || !captureId) throw new ConflictException('This campaign has no PayPal payment to refund');
-    let update: Partial<typeof campaignReservations.$inferInsert>;
-    try {
-      const refund = await this.paypal.refundCapture({ captureId, amountMinor: reservation.releasedKobo, currency: campaign.currency, requestId: `campaign-close-${campaignId}`, note: `Unspent budget from ${campaign.title.slice(0, 100)}` });
-      update = refund.status === 'COMPLETED' ? { refundStatus: 'completed', refundReference: refund.id, refundError: null }
-        : refund.status === 'PENDING' ? { refundStatus: 'pending', refundReference: refund.id, refundError: null }
-        : { refundStatus: 'failed', refundReference: refund.id, refundError: `PayPal reported the refund as ${refund.status.toLowerCase()}` };
-    } catch (error) {
-      this.logger.warn(`PayPal refund failed for campaign ${campaignId}: ${error instanceof Error ? error.message : 'unknown error'}`);
-      update = { refundStatus: 'failed', refundError: 'PayPal could not complete the refund. Try again shortly.' };
-    }
-    await this.database.db.update(campaignReservations).set({ ...update, updatedAt: new Date() }).where(eq(campaignReservations.id, reservation.id));
-    if (update.refundStatus === 'completed') {
-      const business = await this.database.db.query.businesses.findFirst({ where: eq(businesses.id, campaign.businessId) });
-      if (business) await this.notify(business.ownerUserId, 'campaign_refunded', 'Refund sent', `${formatMinor(reservation.releasedKobo, campaign.currency)} of unspent budget from ${campaign.title} was refunded to your PayPal account.`, { campaignId });
-    }
     return this.campaign(campaignId);
   }
 
@@ -374,13 +329,13 @@ export class PlatformService {
     try { new URL(destinationUrl); } catch { throw new BadRequestException('A valid destination URL is required'); }
     const unitPriceKobo = Number(input.unitPriceKobo ?? campaign.unitPriceKobo);
     const targetQuantity = Number(input.targetQuantity ?? campaign.targetQuantity);
-    if (!Number.isInteger(unitPriceKobo) || unitPriceKobo < 100 || !Number.isInteger(targetQuantity) || targetQuantity < 1) throw new BadRequestException('A positive target and unit price of at least 100 kobo are required');
+    if (!Number.isInteger(unitPriceKobo) || unitPriceKobo < 100 || !Number.isInteger(targetQuantity) || targetQuantity < 1) throw new BadRequestException('A positive target and unit price of at least ₦1 are required');
     if (input.targeting) this.validateCampaignTargeting(input.targeting);
     this.validateCampaignDates(input.startsAt, input.endsAt);
     const [updated] = await this.database.db.update(campaigns).set({
       title: input.title?.trim() ?? campaign.title, description: input.description?.trim() ?? campaign.description,
-      conversionType: input.conversionType?.trim() ?? campaign.conversionType, unitPriceKobo, targetQuantity,
-      budgetKobo: unitPriceKobo * targetQuantity, targeting: { ...(campaign.targeting as Record<string, unknown>), ...input.targeting, country: campaignCountry(input.targeting?.location ?? (campaign.targeting as Record<string, unknown>).location), objective: 'visibility', destinationUrl },
+      conversionType: input.conversionType?.trim() ?? campaign.conversionType, currency: CURRENCY, unitPriceKobo, targetQuantity,
+      budgetKobo: unitPriceKobo * targetQuantity, targeting: { ...(campaign.targeting as Record<string, unknown>), ...input.targeting, country: CAMPAIGN_COUNTRY, objective: 'visibility', destinationUrl },
       startsAt: input.startsAt ? new Date(input.startsAt) : campaign.startsAt, endsAt: input.endsAt ? new Date(input.endsAt) : campaign.endsAt,
       status: 'draft', updatedAt: new Date(),
     }).where(eq(campaigns.id, campaignId)).returning();
@@ -465,24 +420,14 @@ export class PlatformService {
   async initializeCampaignFunding(user: AuthenticatedUser, campaignId: string) {
     const campaign = await this.ownedCampaign(user.id, campaignId);
     if (campaign.status !== 'funding_required') throw new ConflictException('Campaign is not ready for funding');
+    this.assertNaira(campaign);
     const business = await this.businessFor(user.id);
     const payer = await this.database.db.query.users.findFirst({ where: eq(users.id, user.id) });
     if (!payer) throw new NotFoundException('Business owner not found');
     const reference = `reelch-${campaign.id}-${randomBytes(8).toString('hex')}`;
-    const provider = this.providerFor(campaign.currency);
-    let initialized: { reference: string; authorization_url: string; access_code?: string; providerResponse: Record<string, unknown> };
-    if (provider === 'paypal') {
-      const returnUrl = new URL(`${process.env.FRONTEND_URL ?? 'http://localhost:3000'}/business/wallet`);
-      returnUrl.searchParams.set('campaignId', campaignId); returnUrl.searchParams.set('provider', 'paypal');
-      const cancelUrl = new URL(returnUrl); cancelUrl.searchParams.set('cancelled', '1');
-      const order = await this.paypal.createOrder({ reference, campaignId, title: campaign.title, amountMinor: campaign.budgetKobo, currency: campaign.currency, returnUrl: returnUrl.toString(), cancelUrl: cancelUrl.toString() });
-      initialized = { reference: order.orderId, authorization_url: order.approveUrl, providerResponse: { orderId: order.orderId, status: order.order.status, internalReference: reference } };
-    } else {
-      const paystack = await this.paystack.initialize({ email: payer.email, amount: campaign.budgetKobo, currency: campaign.currency, reference, campaignId, businessId: business.id });
-      initialized = { ...paystack, providerResponse: paystack };
-    }
+    const initialized = await this.paystack.initialize({ email: payer.email, amount: campaign.budgetKobo, currency: campaign.currency, reference, campaignId, businessId: business.id });
     try {
-      await this.database.db.insert(paymentAttempts).values({ campaignId, businessId: business.id, provider, reference: initialized.reference, accessCode: initialized.access_code, amountKobo: campaign.budgetKobo, currency: campaign.currency, providerResponse: initialized.providerResponse });
+      await this.database.db.insert(paymentAttempts).values({ campaignId, businessId: business.id, provider: 'paystack', reference: initialized.reference, accessCode: initialized.access_code, amountKobo: campaign.budgetKobo, currency: campaign.currency, providerResponse: initialized });
     } catch (cause) {
       this.logger.error(
         `Unable to save payment attempt for campaign ${campaignId}: ${this.databaseErrorDetails(cause)}`,
@@ -491,16 +436,16 @@ export class PlatformService {
       throw new ServiceUnavailableException('Payment could not be started. Please try again.');
     }
     try {
-      await this.audit(user, 'campaign.funding_initialized', 'campaign', campaignId, { provider, reference: initialized.reference, amountKobo: campaign.budgetKobo });
+      await this.audit(user, 'campaign.funding_initialized', 'campaign', campaignId, { provider: 'paystack', reference: initialized.reference, amountKobo: campaign.budgetKobo });
     } catch (cause) {
       this.logger.error(`Unable to write funding audit for campaign ${campaignId}`, cause instanceof Error ? cause.stack : undefined);
     }
-    return { provider, authorizationUrl: initialized.authorization_url, reference: initialized.reference, amountKobo: campaign.budgetKobo, currency: campaign.currency };
+    return { provider: 'paystack', authorizationUrl: initialized.authorization_url, reference: initialized.reference, amountKobo: campaign.budgetKobo, currency: campaign.currency };
   }
 
   async businessWallet(user: AuthenticatedUser) {
     const business = await this.businessFor(user.id);
-    const wallet = await this.database.db.query.wallets.findFirst({ where: and(eq(wallets.ownerType, 'business'), eq(wallets.ownerId, business.id)) });
+    const wallet = await this.database.db.query.wallets.findFirst({ where: and(eq(wallets.ownerType, 'business'), eq(wallets.ownerId, business.id), eq(wallets.currency, CURRENCY)) });
     if (!wallet) throw new NotFoundException('Business wallet not found');
     const [account, ledgerActivity, cardPayments, balanceRows] = await Promise.all([
       this.database.db.query.virtualAccounts.findFirst({ where: and(eq(virtualAccounts.businessId, business.id), eq(virtualAccounts.provider, 'paystack')) }),
@@ -508,9 +453,9 @@ export class PlatformService {
         .from(ledgerEntries).innerJoin(ledgerTransactions, eq(ledgerEntries.transactionId, ledgerTransactions.id))
         .leftJoin(campaigns, sql`${ledgerTransactions.reference} = ${campaigns.id}::text`)
         .where(eq(ledgerEntries.walletId, wallet.id)).orderBy(desc(ledgerEntries.createdAt)).limit(50),
-      this.database.db.select({ id: paymentAttempts.id, provider: paymentAttempts.provider, currency: paymentAttempts.currency, amountKobo: paymentAttempts.amountKobo, createdAt: paymentAttempts.paidAt, updatedAt: paymentAttempts.updatedAt, reference: paymentAttempts.reference, providerResponse: paymentAttempts.providerResponse, campaignTitle: campaigns.title })
+      this.database.db.select({ id: paymentAttempts.id, currency: paymentAttempts.currency, amountKobo: paymentAttempts.amountKobo, createdAt: paymentAttempts.paidAt, updatedAt: paymentAttempts.updatedAt, reference: paymentAttempts.reference, providerResponse: paymentAttempts.providerResponse, campaignTitle: campaigns.title })
         .from(paymentAttempts).innerJoin(campaigns, eq(paymentAttempts.campaignId, campaigns.id))
-        .where(and(eq(paymentAttempts.businessId, business.id), eq(paymentAttempts.status, 'success')))
+        .where(and(eq(paymentAttempts.businessId, business.id), eq(paymentAttempts.provider, 'paystack'), eq(paymentAttempts.status, 'success')))
         .orderBy(desc(paymentAttempts.paidAt)).limit(50),
       this.database.db.select({ balance: sql<number>`coalesce(sum(case when ${ledgerEntries.direction} = 'credit' then ${ledgerEntries.amountKobo} else -${ledgerEntries.amountKobo} end), 0)::bigint` }).from(ledgerEntries).where(eq(ledgerEntries.walletId, wallet.id)),
     ]);
@@ -546,12 +491,11 @@ export class PlatformService {
           reference: payment.reference,
           title: 'Campaign funded',
           description: payment.campaignTitle,
-          source: payment.provider === 'paypal' ? 'PayPal' : `Paystack ${channel}`,
+          source: `Paystack ${channel}`,
         };
       }),
     ].sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime()).slice(0, 50);
-    const { paymentProvider } = this.publicConfig();
-    return { balanceKobo, currency: wallet.currency, paymentProvider, campaignCurrency: this.platformCurrency(), account: account ? { accountName: account.accountName, accountNumber: account.accountNumber, bankName: account.bankName, bankSlug: account.bankSlug, currency: account.currency, isActive: account.isActive } : null, entries };
+    return { balanceKobo, currency: wallet.currency, account: account ? { accountName: account.accountName, accountNumber: account.accountNumber, bankName: account.bankName, bankSlug: account.bankSlug, currency: account.currency, isActive: account.isActive } : null, entries };
   }
 
   async createBusinessVirtualAccount(user: AuthenticatedUser) {
@@ -574,11 +518,11 @@ export class PlatformService {
   async fundCampaignFromWallet(user: AuthenticatedUser, campaignId: string) {
     const campaign = await this.ownedCampaign(user.id, campaignId);
     if (campaign.status !== 'funding_required') throw new ConflictException('Campaign is not ready for funding');
+    this.assertNaira(campaign);
     const business = await this.businessFor(user.id);
     return this.database.db.transaction(async (tx) => {
-      const businessWallet = await tx.query.wallets.findFirst({ where: and(eq(wallets.ownerType, 'business'), eq(wallets.ownerId, business.id)) });
+      const businessWallet = await tx.query.wallets.findFirst({ where: and(eq(wallets.ownerType, 'business'), eq(wallets.ownerId, business.id), eq(wallets.currency, CURRENCY)) });
       if (!businessWallet) throw new NotFoundException('Business wallet not found');
-      if (businessWallet.currency !== campaign.currency) throw new ConflictException(`Fund this ${campaign.currency} campaign with ${this.providerFor(campaign.currency) === 'paypal' ? 'PayPal' : 'Paystack'}`);
       const balances = await tx.select({ balance: sql<number>`coalesce(sum(case when ${ledgerEntries.direction} = 'credit' then ${ledgerEntries.amountKobo} else -${ledgerEntries.amountKobo} end), 0)::bigint` }).from(ledgerEntries).where(eq(ledgerEntries.walletId, businessWallet.id));
       if (Number(balances[0]?.balance ?? 0) < campaign.budgetKobo) throw new ConflictException('Your wallet balance is not enough to fund this campaign');
       const [created] = await tx.insert(wallets).values({ ownerType: 'campaign_reserve', ownerId: campaign.id }).onConflictDoNothing().returning();
@@ -597,18 +541,16 @@ export class PlatformService {
   }
 
   async processPaystackWalletDeposit(verified: PaystackVerification) {
-    if (verified.status !== 'success' || !verified.customer?.customer_code || !Number.isInteger(Number(verified.amount)) || Number(verified.amount) <= 0) return { received: true };
+    if (verified.status !== 'success' || verified.currency !== CURRENCY || !verified.customer?.customer_code || !Number.isInteger(Number(verified.amount)) || Number(verified.amount) <= 0) return { received: true };
     const account = await this.database.db.query.virtualAccounts.findFirst({ where: and(eq(virtualAccounts.provider, 'paystack'), eq(virtualAccounts.providerCustomerCode, verified.customer.customer_code), eq(virtualAccounts.isActive, true)) });
     if (!account) return { received: true };
     return this.database.db.transaction(async (tx) => {
       const idempotencyKey = `paystack-wallet:${verified.reference}`;
       const existing = await tx.query.ledgerTransactions.findFirst({ where: eq(ledgerTransactions.idempotencyKey, idempotencyKey) });
       if (existing) return { received: true, transactionId: existing.id };
-      const wallet = await tx.query.wallets.findFirst({ where: and(eq(wallets.ownerType, 'business'), eq(wallets.ownerId, account.businessId)) });
+      const wallet = await tx.query.wallets.findFirst({ where: and(eq(wallets.ownerType, 'business'), eq(wallets.ownerId, account.businessId), eq(wallets.currency, CURRENCY)) });
       if (!wallet) throw new Error('Business wallet not found');
-      const [clearingCreated] = await tx.insert(wallets).values({ ownerType: 'payment_clearing', ownerId: account.businessId }).onConflictDoNothing().returning();
-      const clearing = clearingCreated ?? await tx.query.wallets.findFirst({ where: and(eq(wallets.ownerType, 'payment_clearing'), eq(wallets.ownerId, account.businessId)) });
-      if (!clearing) throw new Error('Payment clearing wallet not found');
+      const clearing = await this.walletFor(tx, 'payment_clearing', account.businessId, CURRENCY);
       const amountKobo = Number(verified.amount);
       const [transaction] = await tx.insert(ledgerTransactions).values({ type: 'wallet_deposit', reference: verified.reference, idempotencyKey, metadata: { provider: 'paystack', channel: verified.channel } }).onConflictDoNothing({ target: ledgerTransactions.idempotencyKey }).returning();
       if (!transaction) {
@@ -629,39 +571,7 @@ export class PlatformService {
     const attempt = await this.database.db.query.paymentAttempts.findFirst({ where: and(eq(paymentAttempts.campaignId, campaignId), eq(paymentAttempts.reference, reference)) });
     if (!attempt) throw new NotFoundException('Payment attempt not found');
     if (attempt.status === 'success') return { campaignId, status: 'live', reference };
-    const verified = attempt.provider === 'paypal' ? await this.paypal.captureOrder(reference) : this.fromPaystack(await this.paystack.verify(reference));
-    return this.finalizeFunding(reference, verified, user.id);
-  }
-
-  private fromPaystack(verified: PaystackVerification): FundingVerification {
-    return { reference: verified.reference, succeeded: verified.status === 'success', status: verified.status, amountMinor: Number(verified.amount), currency: verified.currency, paidAt: verified.paid_at ?? undefined, channel: verified.channel ?? 'card', raw: verified as unknown as Record<string, unknown> };
-  }
-
-  async processPaypalWebhook(event: { id?: string; event_type?: string; resource?: Record<string, unknown> }, payloadHash: string) {
-    if (!event.id || !event.event_type) return { received: true };
-    const receipt = await this.storeWebhookReceipt({ provider: 'paypal', externalId: event.id, eventType: event.event_type, payloadHash });
-    if (receipt?.status === 'processed') return { received: true };
-    const resource = event.resource ?? {};
-    try {
-      if (event.event_type === 'CHECKOUT.ORDER.APPROVED' || event.event_type === 'PAYMENT.CAPTURE.COMPLETED') {
-        const related = (resource.supplementary_data as { related_ids?: { order_id?: string } } | undefined)?.related_ids;
-        const orderId = event.event_type === 'CHECKOUT.ORDER.APPROVED' ? String(resource.id ?? '') : String(related?.order_id ?? '');
-        const attempt = orderId ? await this.database.db.query.paymentAttempts.findFirst({ where: and(eq(paymentAttempts.provider, 'paypal'), eq(paymentAttempts.reference, orderId)) }) : undefined;
-        if (attempt && attempt.status !== 'success') {
-          const business = await this.database.db.query.businesses.findFirst({ where: eq(businesses.id, attempt.businessId) });
-          if (business) await this.finalizeFunding(orderId, event.event_type === 'CHECKOUT.ORDER.APPROVED' ? await this.paypal.captureOrder(orderId) : await this.paypal.getOrder(orderId), business.ownerUserId);
-        }
-      } else if (event.event_type.startsWith('PAYMENT.PAYOUTS-ITEM.') || event.event_type.startsWith('PAYMENT.PAYOUTSBATCH.')) {
-        const batchId = String(resource.payout_batch_id ?? (resource.batch_header as { payout_batch_id?: string } | undefined)?.payout_batch_id ?? '');
-        const withdrawal = batchId ? await this.database.db.query.withdrawals.findFirst({ where: eq(withdrawals.providerReference, batchId) }) : undefined;
-        if (withdrawal) await this.syncPaypalPayout(withdrawal.id);
-      }
-      if (receipt) await this.database.db.update(inboundWebhookEvents).set({ status: 'processed', processedAt: new Date(), attempts: sql`${inboundWebhookEvents.attempts} + 1`, lastError: null }).where(eq(inboundWebhookEvents.id, receipt.id));
-    } catch (error) {
-      if (receipt) await this.database.db.update(inboundWebhookEvents).set({ status: 'failed', attempts: sql`${inboundWebhookEvents.attempts} + 1`, lastError: 'PayPal event processing failed; inspect API logs' }).where(eq(inboundWebhookEvents.id, receipt.id));
-      throw error;
-    }
-    return { received: true };
+    return this.finalizeFunding(reference, await this.paystack.verify(reference), user.id);
   }
 
   async processPaystackSuccess(reference: string) {
@@ -669,7 +579,7 @@ export class PlatformService {
     if (!attempt || attempt.status === 'success') return { received: true };
     const business = await this.database.db.query.businesses.findFirst({ where: eq(businesses.id, attempt.businessId) });
     if (!business) throw new NotFoundException('Business not found');
-    return this.finalizeFunding(reference, this.fromPaystack(await this.paystack.verify(reference)), business.ownerUserId);
+    return this.finalizeFunding(reference, await this.paystack.verify(reference), business.ownerUserId);
   }
 
   async processPaystackCharge(reference: string) {
@@ -678,23 +588,24 @@ export class PlatformService {
     return this.processPaystackWalletDeposit(await this.paystack.verify(reference));
   }
 
-  private async finalizeFunding(reference: string, verified: FundingVerification, actorUserId: string) {
+  private async finalizeFunding(reference: string, verified: PaystackVerification, actorUserId: string) {
     const attempt = await this.database.db.query.paymentAttempts.findFirst({ where: eq(paymentAttempts.reference, reference) });
     if (!attempt) throw new NotFoundException('Payment attempt not found');
     const campaign = await this.campaign(attempt.campaignId);
-    if (verified.reference !== reference || !verified.succeeded || verified.amountMinor !== attempt.amountKobo || verified.currency !== attempt.currency) {
-      await this.database.db.update(paymentAttempts).set({ status: verified.status.toLowerCase() || 'failed', providerResponse: verified.raw, updatedAt: new Date() }).where(eq(paymentAttempts.id, attempt.id));
+    if (verified.reference !== reference || verified.status !== 'success' || Number(verified.amount) !== attempt.amountKobo || verified.currency !== attempt.currency) {
+      // Only a payment that matches in full may be stored as a success; anything else must stay re-checkable.
+      await this.database.db.update(paymentAttempts).set({ status: verified.status === 'success' ? 'mismatch' : verified.status || 'failed', providerResponse: verified, updatedAt: new Date() }).where(eq(paymentAttempts.id, attempt.id));
       throw new ConflictException('Payment has not been successfully verified for the required amount');
     }
     if (campaign.status === 'live') return { campaignId: campaign.id, status: 'live', reference };
     if (campaign.status !== 'funding_required') throw new ConflictException('Campaign is not ready for funding');
     return this.database.db.transaction(async (tx) => {
-      const idempotencyKey = attempt.provider === 'paystack' ? `paystack:${reference}` : `${attempt.provider}:${reference}`;
+      const idempotencyKey = `paystack:${reference}`;
       const existing = await tx.query.ledgerTransactions.findFirst({ where: eq(ledgerTransactions.idempotencyKey, idempotencyKey) });
       if (existing) return { campaignId: campaign.id, status: 'live', transactionId: existing.id, reference };
       const wallet = await this.walletFor(tx, 'campaign_reserve', campaign.id, campaign.currency);
       const clearing = await this.walletFor(tx, 'payment_clearing', campaign.businessId, campaign.currency);
-      const [transaction] = await tx.insert(ledgerTransactions).values({ type: 'campaign_funding', reference, idempotencyKey, metadata: { provider: attempt.provider, channel: verified.channel } }).returning();
+      const [transaction] = await tx.insert(ledgerTransactions).values({ type: 'campaign_funding', reference, idempotencyKey, metadata: { provider: 'paystack', channel: verified.channel } }).returning();
       await tx.insert(ledgerEntries).values([
         { transactionId: transaction.id, walletId: clearing.id, direction: 'debit', amountKobo: campaign.budgetKobo, currency: campaign.currency },
         { transactionId: transaction.id, walletId: wallet.id, direction: 'credit', amountKobo: campaign.budgetKobo, currency: campaign.currency },
@@ -702,7 +613,7 @@ export class PlatformService {
       await tx.insert(campaignReservations).values({ campaignId: campaign.id, walletId: wallet.id, amountKobo: campaign.budgetKobo });
       await tx.update(campaigns).set({ status: 'live', updatedAt: new Date() }).where(eq(campaigns.id, campaign.id));
       await tx.insert(campaignStatusHistory).values({ campaignId: campaign.id, fromStatus: campaign.status, toStatus: 'live', actorUserId });
-      await tx.update(paymentAttempts).set({ status: 'success', paidAt: verified.paidAt ? new Date(verified.paidAt) : new Date(), providerResponse: verified.raw, updatedAt: new Date() }).where(eq(paymentAttempts.id, attempt.id));
+      await tx.update(paymentAttempts).set({ status: 'success', paidAt: verified.paid_at ? new Date(verified.paid_at) : new Date(), providerResponse: verified, updatedAt: new Date() }).where(eq(paymentAttempts.id, attempt.id));
       return { campaignId: campaign.id, status: 'live', transactionId: transaction.id, reference };
     });
   }
@@ -713,7 +624,7 @@ export class PlatformService {
     const opportunities = await this.database.db.select({ campaign: campaigns, businessName: businesses.name, assignmentStatus: campaignPromoters.status })
       .from(campaigns).innerJoin(businesses, eq(campaigns.businessId, businesses.id))
       .leftJoin(campaignPromoters, and(eq(campaignPromoters.campaignId, campaigns.id), eq(campaignPromoters.promoterId, promoter.id)))
-      .where(eq(campaigns.status, 'live')).orderBy(desc(campaigns.createdAt));
+      .where(and(eq(campaigns.status, 'live'), eq(campaigns.currency, CURRENCY))).orderBy(desc(campaigns.createdAt));
     const niches = new Set(promoter.niches.map(value => value.toLowerCase()));
     return opportunities.filter(({ campaign, assignmentStatus }) => {
       if (assignmentStatus === 'removed') return false;
@@ -745,7 +656,7 @@ export class PlatformService {
     await this.releaseLapsedSlots(eq(campaignPromoters.campaignId, campaignId));
     const result = await this.database.db.transaction(async (tx) => {
       const campaign = await tx.query.campaigns.findFirst({ where: eq(campaigns.id, campaignId) });
-      if (!campaign || campaign.status !== 'live') throw new ConflictException('This campaign is no longer open');
+      if (!campaign || campaign.status !== 'live' || campaign.currency !== CURRENCY) throw new ConflictException('This campaign is no longer open');
       const existing = await tx.query.campaignPromoters.findFirst({ where: and(eq(campaignPromoters.campaignId, campaignId), eq(campaignPromoters.promoterId, promoter.id)) });
       if (existing?.status === 'removed') throw new ConflictException('Your slot on this campaign was released and cannot be rejoined');
       if (existing) {
@@ -873,7 +784,7 @@ export class PlatformService {
       const [finalConversion] = await tx.update(conversions).set({ status: billable ? 'billable' : 'rejected', verifiedAt: billable ? new Date() : undefined, rejectionReason, updatedAt: new Date() }).where(eq(conversions.id, conversion.id)).returning();
       await tx.insert(verificationResults).values({ conversionId: conversion.id, outcome: billable ? 'verified' : 'rejected', checks: { liveCampaign: campaign?.status === 'live', conversionTypeMatches: campaign?.conversionType === input.conversionType, activeAssignment: Boolean(assignment), fundsAtomicallyClaimed: billable } });
       if (!billable || !campaign || !assignment || !reservation) return finalConversion;
-      const promoterWallet = await tx.query.wallets.findFirst({ where: and(eq(wallets.ownerType, 'promoter'), eq(wallets.ownerId, referral.promoterId)) });
+      const promoterWallet = await tx.query.wallets.findFirst({ where: and(eq(wallets.ownerType, 'promoter'), eq(wallets.ownerId, referral.promoterId), eq(wallets.currency, campaign.currency)) });
       if (!promoterWallet) throw new Error('Promoter wallet not found');
       const [ledgerTransaction] = await tx.insert(ledgerTransactions).values({ type: 'promoter_earning', reference: conversion.id, idempotencyKey: `conversion:${conversion.id}` }).returning();
       await tx.insert(ledgerEntries).values([
@@ -897,30 +808,36 @@ export class PlatformService {
       .from(promoterApplications).innerJoin(campaigns, eq(promoterApplications.campaignId, campaigns.id)).innerJoin(businesses, eq(campaigns.businessId, businesses.id))
       .where(eq(promoterApplications.promoterId, promoter.id)).orderBy(desc(promoterApplications.updatedAt));
     const deadlines = await this.firstProofDeadlines(assignments.map(row => row.assignment));
-    return { promoter, assignments: assignments.map(row => ({ ...row, submitBy: deadlines.get(row.assignment.id) ?? null })), applications, earnings: await this.promoterBalance(promoter.id, this.platformCurrency()) };
+    return { promoter, assignments: assignments.map(row => ({ ...row, submitBy: deadlines.get(row.assignment.id) ?? null })), applications, earnings: await this.promoterBalance(promoter.id) };
   }
 
-  private async promoterBalance(promoterId: string, currency: string) {
+  private async promoterBalance(promoterId: string) {
     const entries = await this.database.db.select({ direction: ledgerEntries.direction, amountKobo: ledgerEntries.amountKobo, createdAt: ledgerEntries.createdAt, type: ledgerTransactions.type, reference: ledgerTransactions.reference })
       .from(ledgerEntries).innerJoin(wallets, eq(ledgerEntries.walletId, wallets.id)).innerJoin(ledgerTransactions, eq(ledgerEntries.transactionId, ledgerTransactions.id))
-      .where(and(eq(wallets.ownerType, 'promoter'), eq(wallets.ownerId, promoterId), eq(wallets.currency, currency))).orderBy(desc(ledgerEntries.createdAt));
+      .where(and(eq(wallets.ownerType, 'promoter'), eq(wallets.ownerId, promoterId), eq(wallets.currency, CURRENCY))).orderBy(desc(ledgerEntries.createdAt));
     const availableKobo = entries.reduce((sum, entry) => sum + (entry.direction === 'credit' ? entry.amountKobo : -entry.amountKobo), 0);
-    return { availableKobo, currency, entries };
+    return { availableKobo, currency: CURRENCY, entries };
   }
 
   async promoterEarnings(user: AuthenticatedUser) {
     const promoter = await this.promoterFor(user.id);
-    const currency = this.platformCurrency();
-    // Without a public webhook URL (local demos), refresh in-flight PayPal payouts on read.
-    const pending = await this.database.db.select({ id: withdrawals.id }).from(withdrawals).where(and(eq(withdrawals.promoterId, promoter.id), eq(withdrawals.status, 'processing'), sql`${withdrawals.providerReference} is not null`)).limit(5);
-    await Promise.all(pending.map(row => this.syncPaypalPayout(row.id).catch(() => undefined)));
-    const [balance, account, history] = await Promise.all([
-      this.promoterBalance(promoter.id, currency),
-      this.database.db.query.payoutAccounts.findFirst({ where: and(eq(payoutAccounts.promoterId, promoter.id), eq(payoutAccounts.provider, 'paypal'), eq(payoutAccounts.isDefault, true)) }),
-      this.database.db.select().from(withdrawals).where(eq(withdrawals.promoterId, promoter.id)).orderBy(desc(withdrawals.createdAt)).limit(50),
+    const [balance, account, history, bankNames] = await Promise.all([
+      this.promoterBalance(promoter.id),
+      this.database.db.query.payoutAccounts.findFirst({ where: and(eq(payoutAccounts.promoterId, promoter.id), eq(payoutAccounts.provider, 'paystack'), eq(payoutAccounts.isDefault, true)) }),
+      this.database.db.select({ id: withdrawals.id, amountKobo: withdrawals.amountKobo, currency: withdrawals.currency, status: withdrawals.status, failureReason: withdrawals.failureReason, createdAt: withdrawals.createdAt })
+        .from(withdrawals).where(and(eq(withdrawals.promoterId, promoter.id), eq(withdrawals.currency, CURRENCY))).orderBy(desc(withdrawals.createdAt)).limit(50),
+      this.bankNames(),
     ]);
-    return { ...balance, paymentProvider: this.providerFor(currency), minimumWithdrawalKobo: this.minimumWithdrawal(currency), payoutAccount: account ? { id: account.id, provider: account.provider, email: account.providerRecipientCode } : null, withdrawals: history };
+    return { ...balance, minimumWithdrawalKobo: MINIMUM_WITHDRAWAL_KOBO, payoutAccount: account ? { id: account.id, accountName: account.accountName, accountLast4: account.accountLast4, bankCode: account.bankCode, bankName: bankNames.get(account.bankCode) ?? null } : null, withdrawals: history };
   }
+
+  // Names are only for display, so a Paystack outage must not break the pages that show them.
+  private async bankNames() {
+    const banks = await this.paystack.listBanks().catch(() => []);
+    return new Map(banks.map(bank => [bank.code, bank.name]));
+  }
+
+  payoutBanks() { return this.paystack.listBanks(); }
 
   // ---- Connected social accounts (TikTok) ----
 
@@ -993,24 +910,6 @@ export class PlatformService {
     }
   }
 
-  async setPaypalPayoutAccount(user: AuthenticatedUser, input: { email: string }) {
-    const promoter = await this.promoterFor(user.id);
-    const email = input.email?.trim().toLowerCase();
-    if (!email || email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new BadRequestException('Enter the email address of your PayPal account');
-    const account = await this.database.db.transaction(async (tx) => {
-      await tx.update(payoutAccounts).set({ isDefault: false, updatedAt: new Date() }).where(and(eq(payoutAccounts.promoterId, promoter.id), eq(payoutAccounts.provider, 'paypal')));
-      const existing = await tx.query.payoutAccounts.findFirst({ where: and(eq(payoutAccounts.provider, 'paypal'), eq(payoutAccounts.providerRecipientCode, email)) });
-      if (existing && existing.promoterId !== promoter.id) throw new ConflictException('This PayPal email is linked to another promoter');
-      if (existing) { const [updated] = await tx.update(payoutAccounts).set({ isDefault: true, updatedAt: new Date() }).where(eq(payoutAccounts.id, existing.id)).returning(); return updated; }
-      const [created] = await tx.insert(payoutAccounts).values({ promoterId: promoter.id, provider: 'paypal', bankCode: 'paypal', accountLast4: '', accountName: email, providerRecipientCode: email }).returning();
-      return created;
-    });
-    await this.audit(user, 'payout_account.paypal_linked', 'payout_account', account.id);
-    return { id: account.id, provider: 'paypal', email };
-  }
-
-  private minimumWithdrawal(currency: string) { return currency === 'NGN' ? 100_000 : Number(process.env.PAYPAL_MIN_PAYOUT_MINOR ?? 100); }
-
   async flagConversion(user: AuthenticatedUser, conversionId: string, rule: string, riskScore: number) {
     if (!rule || !Number.isInteger(riskScore) || riskScore < 0 || riskScore > 100) throw new BadRequestException('Rule and risk score from 0 to 100 are required');
     const [flag] = await this.database.db.insert(fraudFlags).values({ conversionId, rule, riskScore }).returning();
@@ -1018,84 +917,59 @@ export class PlatformService {
     return flag;
   }
 
-  async addPayoutAccount(user: AuthenticatedUser, input: { provider: string; bankCode: string; accountLast4: string; accountName: string; providerRecipientCode: string }) {
+  // Paystack confirms who owns the account; the name and recipient code never come from the client.
+  async addPayoutAccount(user: AuthenticatedUser, input: { bankCode?: string; accountNumber?: string }) {
     const promoter = await this.promoterFor(user.id);
-    if (!input.provider || !input.bankCode || !/^\d{4}$/.test(input.accountLast4) || !input.accountName || !input.providerRecipientCode) {
-      throw new BadRequestException('Verified provider recipient details and four account-ending digits are required');
-    }
-    const [account] = await this.database.db.insert(payoutAccounts).values({ promoterId: promoter.id, ...input }).returning();
+    const bankCode = String(input.bankCode ?? '').trim(); const accountNumber = String(input.accountNumber ?? '').trim();
+    if (!/^\d{10}$/.test(accountNumber)) throw new BadRequestException('Enter a 10-digit account number');
+    const bank = (await this.paystack.listBanks()).find(item => item.code === bankCode);
+    if (!bank) throw new BadRequestException('Select your bank');
+    const resolved = await this.paystack.resolveAccount({ accountNumber, bankCode });
+    const recipientCode = await this.paystack.createTransferRecipient({ name: resolved.account_name, accountNumber, bankCode });
+    const values = { bankCode, accountLast4: accountNumber.slice(-4), accountName: resolved.account_name, isDefault: true, updatedAt: new Date() };
+    const account = await this.database.db.transaction(async (tx) => {
+      const existing = await tx.query.payoutAccounts.findFirst({ where: and(eq(payoutAccounts.provider, 'paystack'), eq(payoutAccounts.providerRecipientCode, recipientCode)) });
+      if (existing && existing.promoterId !== promoter.id) throw new ConflictException('This bank account is linked to another promoter');
+      await tx.update(payoutAccounts).set({ isDefault: false, updatedAt: new Date() }).where(eq(payoutAccounts.promoterId, promoter.id));
+      const [saved] = existing
+        ? await tx.update(payoutAccounts).set(values).where(eq(payoutAccounts.id, existing.id)).returning()
+        : await tx.insert(payoutAccounts).values({ promoterId: promoter.id, provider: 'paystack', providerRecipientCode: recipientCode, ...values }).returning();
+      return saved;
+    });
     await this.audit(user, 'payout_account.added', 'payout_account', account.id);
-    return account;
+    return { id: account.id, accountName: account.accountName, accountLast4: account.accountLast4, bankCode, bankName: bank.name };
   }
 
   async requestWithdrawal(user: AuthenticatedUser, input: { payoutAccountId: string; amountKobo: number }, idempotencyKey: string) {
-    const currency = this.platformCurrency();
-    const minimum = this.minimumWithdrawal(currency);
-    if (!idempotencyKey || !Number.isInteger(input.amountKobo) || input.amountKobo < minimum) {
-      throw new BadRequestException(`Idempotency-Key and a withdrawal of at least ${(minimum / 100).toFixed(2)} ${currency} are required`);
+    if (!idempotencyKey || !Number.isInteger(input.amountKobo) || input.amountKobo < MINIMUM_WITHDRAWAL_KOBO) {
+      throw new BadRequestException(`Idempotency-Key and a withdrawal of at least ₦${(MINIMUM_WITHDRAWAL_KOBO / 100).toLocaleString('en-NG')} are required`);
     }
     const promoter = await this.promoterFor(user.id);
-    const withdrawal = await this.holdWithdrawal(promoter.id, input.payoutAccountId, input.amountKobo, currency, idempotencyKey);
-    const account = await this.database.db.query.payoutAccounts.findFirst({ where: eq(payoutAccounts.id, withdrawal.payoutAccountId) });
-    // PayPal withdrawals settle immediately; other rails wait for an administrator.
-    if (account?.provider === 'paypal' && withdrawal.status === 'requested') return this.sendPaypalPayout(withdrawal.id, user.id);
-    return withdrawal;
-  }
-
-  private holdWithdrawal(promoterId: string, payoutAccountId: string, amountKobo: number, currency: string, idempotencyKey: string) {
+    const { payoutAccountId, amountKobo } = input;
+    const promoterId = promoter.id;
     return this.database.db.transaction(async (tx) => {
       const existing = await tx.query.withdrawals.findFirst({ where: eq(withdrawals.idempotencyKey, idempotencyKey) });
-      if (existing) return existing;
-      const account = await tx.query.payoutAccounts.findFirst({ where: and(eq(payoutAccounts.id, payoutAccountId), eq(payoutAccounts.promoterId, promoterId)) });
+      if (existing) {
+        if (existing.promoterId !== promoterId) throw new ConflictException('This withdrawal request was already used');
+        return existing;
+      }
+      const account = await tx.query.payoutAccounts.findFirst({ where: and(eq(payoutAccounts.id, payoutAccountId), eq(payoutAccounts.promoterId, promoterId), eq(payoutAccounts.provider, 'paystack')) });
       if (!account) throw new NotFoundException('Payout account not found');
-      const promoterWallet = await tx.query.wallets.findFirst({ where: and(eq(wallets.ownerType, 'promoter'), eq(wallets.ownerId, promoterId), eq(wallets.currency, currency)) });
+      const promoterWallet = await tx.query.wallets.findFirst({ where: and(eq(wallets.ownerType, 'promoter'), eq(wallets.ownerId, promoterId), eq(wallets.currency, CURRENCY)) });
       if (!promoterWallet) throw new NotFoundException('Promoter wallet not found');
       const balanceRows = await tx.select({ balance: sql<number>`coalesce(sum(case when ${ledgerEntries.direction} = 'credit' then ${ledgerEntries.amountKobo} else -${ledgerEntries.amountKobo} end), 0)::bigint` }).from(ledgerEntries).where(eq(ledgerEntries.walletId, promoterWallet.id));
       const balance = Number(balanceRows[0]?.balance ?? 0);
       if (balance < amountKobo) throw new ConflictException('Insufficient available earnings');
-      const clearing = await this.walletFor(tx, 'payout_clearing', promoterId, currency);
+      const clearing = await this.walletFor(tx, 'payout_clearing', promoterId, CURRENCY);
       const feeKobo = 0;
-      const [withdrawal] = await tx.insert(withdrawals).values({ promoterId, payoutAccountId: account.id, amountKobo, feeKobo, netAmountKobo: amountKobo - feeKobo, currency, idempotencyKey }).returning();
+      const [withdrawal] = await tx.insert(withdrawals).values({ promoterId, payoutAccountId: account.id, amountKobo, feeKobo, netAmountKobo: amountKobo - feeKobo, currency: CURRENCY, idempotencyKey }).returning();
       const [transaction] = await tx.insert(ledgerTransactions).values({ type: 'withdrawal_hold', reference: withdrawal.id, idempotencyKey: `withdrawal-hold:${withdrawal.id}` }).returning();
       await tx.insert(ledgerEntries).values([
-        { transactionId: transaction.id, walletId: promoterWallet.id, direction: 'debit', amountKobo, currency },
-        { transactionId: transaction.id, walletId: clearing.id, direction: 'credit', amountKobo, currency },
+        { transactionId: transaction.id, walletId: promoterWallet.id, direction: 'debit', amountKobo, currency: CURRENCY },
+        { transactionId: transaction.id, walletId: clearing.id, direction: 'credit', amountKobo, currency: CURRENCY },
       ]);
       return withdrawal;
     }, { isolationLevel: 'serializable' });
-  }
-
-  async sendPaypalPayout(withdrawalId: string, actorUserId: string | null) {
-    const [claimed] = await this.database.db.update(withdrawals).set({ status: 'processing', processedBy: actorUserId, updatedAt: new Date() })
-      .where(and(eq(withdrawals.id, withdrawalId), inArray(withdrawals.status, ['requested', 'reviewing']))).returning();
-    if (!claimed) throw new ConflictException('Withdrawal is not awaiting payout');
-    const account = await this.database.db.query.payoutAccounts.findFirst({ where: eq(payoutAccounts.id, claimed.payoutAccountId) });
-    if (account?.provider !== 'paypal') throw new ConflictException('Withdrawal is not linked to a PayPal account');
-    try {
-      // The withdrawal id is the sender_batch_id, so PayPal rejects accidental duplicates.
-      const batchId = await this.paypal.createPayout({ senderBatchId: claimed.id, receiver: account.providerRecipientCode, amountMinor: claimed.netAmountKobo, currency: claimed.currency, note: 'Your verified Reelch campaign earnings' });
-      const [updated] = await this.database.db.update(withdrawals).set({ providerReference: batchId, updatedAt: new Date() }).where(eq(withdrawals.id, claimed.id)).returning();
-      await this.systemAudit(actorUserId, 'withdrawal.paypal_payout_sent', 'withdrawal', claimed.id, { batchId });
-      return updated;
-    } catch (error) {
-      // Leave it reviewable rather than reversing: the payout may still have reached PayPal.
-      await this.database.db.update(withdrawals).set({ status: 'reviewing', failureReason: error instanceof Error ? error.message.slice(0, 300) : 'PayPal payout failed', updatedAt: new Date() }).where(eq(withdrawals.id, claimed.id));
-      throw error;
-    }
-  }
-
-  async syncPaypalPayout(withdrawalId: string) {
-    const withdrawal = await this.database.db.query.withdrawals.findFirst({ where: eq(withdrawals.id, withdrawalId) });
-    if (!withdrawal?.providerReference) throw new NotFoundException('PayPal payout not found');
-    if (withdrawal.status !== 'processing') return withdrawal;
-    const batch = await this.paypal.getPayout(withdrawal.providerReference);
-    const item = batch.items?.[0];
-    const status = item?.transaction_status ?? batch.batch_header.batch_status;
-    if (status === 'SUCCESS') return this.settleWithdrawal(null, withdrawal.id, { outcome: 'paid', providerReference: item?.transaction_id ?? withdrawal.providerReference });
-    if (['FAILED', 'RETURNED', 'BLOCKED', 'REFUNDED', 'REVERSED', 'DENIED'].includes(status)) {
-      return this.settleWithdrawal(null, withdrawal.id, { outcome: 'failed', providerReference: withdrawal.providerReference, reason: item?.errors?.message ?? `PayPal reported ${status.toLowerCase()}` });
-    }
-    return withdrawal;
   }
 
   async processWithdrawal(user: AuthenticatedUser, withdrawalId: string, input: { outcome: 'paid' | 'failed'; providerReference?: string; reason?: string }) {
@@ -1286,17 +1160,13 @@ export class PlatformService {
     await this.systemAudit(null, 'proof.ai_reviewed', 'proof_submission', proof.id, { reviewId: review.id, decision: outcome.decision, model: meta.model });
 
     if (outcome.decision === 'auto_approve') {
-      let approved = false;
       try {
         await this.decideProofReview(null, proof.id, { decision: 'approved', reason: `Automatically approved by AI verification (${outcome.assurance.replace('_', ' ')})` });
-        approved = true;
       } catch (error) {
         // Funding or allocation limits can still block approval; leave it for a reviewer.
         this.logger.warn(`Automatic approval skipped for proof ${proof.id}: ${error instanceof Error ? error.message : 'unknown error'}`);
         await this.database.db.update(proofSubmissions).set({ status: 'under_review', updatedAt: new Date() }).where(and(eq(proofSubmissions.id, proof.id), eq(proofSubmissions.status, 'submitted')));
       }
-      // Earnings are already credited; a failed payout stays reviewable on the withdrawal.
-      if (approved) await this.autoPayout(proof.promoterId, campaign.unitPriceKobo, campaign.currency, proof.id).catch(error => this.logger.warn(`Automatic PayPal payout failed for proof ${proof.id}: ${error instanceof Error ? error.message : 'unknown error'}`));
     } else if (proof.status === 'submitted') {
       await this.database.db.update(proofSubmissions).set({ status: 'under_review', updatedAt: new Date() }).where(and(eq(proofSubmissions.id, proof.id), eq(proofSubmissions.status, 'submitted')));
     }
@@ -1313,20 +1183,6 @@ export class PlatformService {
       const extracted = (aiReview?.assessment as AiProofAssessment | null)?.extracted;
       return extracted && proof.fingerprint && isNearDuplicate(current, { fingerprint: proof.fingerprint, views: extracted.views, handle: extracted.handle });
     });
-  }
-
-  private async autoPayout(promoterId: string, amountKobo: number, currency: string, proofId: string) {
-    if (this.providerFor(currency) !== 'paypal' || process.env.PAYPAL_AUTO_PAYOUT === 'false') return;
-    const promoter = await this.database.db.query.promoters.findFirst({ where: eq(promoters.id, promoterId) });
-    const account = await this.database.db.query.payoutAccounts.findFirst({ where: and(eq(payoutAccounts.promoterId, promoterId), eq(payoutAccounts.provider, 'paypal'), eq(payoutAccounts.isDefault, true)) });
-    if (!account) {
-      if (promoter) await this.notify(promoter.userId, 'payout_account_required', 'Add your PayPal email', 'Your earnings are ready. Add a PayPal email under Earnings to receive automatic payouts.', { proofId });
-      return;
-    }
-    const withdrawal = await this.holdWithdrawal(promoterId, account.id, amountKobo, currency, `auto-proof:${proofId}`);
-    if (withdrawal.status !== 'requested') return;
-    await this.sendPaypalPayout(withdrawal.id, null);
-    if (this.jobs.enabled) await this.jobs.enqueuePayoutSync(withdrawal.id).catch(error => this.logger.warn(`Could not queue payout sync for ${withdrawal.id}: ${error instanceof Error ? error.message : 'unknown error'}`));
   }
 
   async promoterProofs(user: AuthenticatedUser) {
@@ -1377,13 +1233,7 @@ export class PlatformService {
 
   async reviewProof(user: AuthenticatedUser, proofId: string, input: { decision: 'approved' | 'rejected'; reason?: string }) {
     if (input.decision === 'rejected' && !input.reason) throw new BadRequestException('A rejection reason is required');
-    const proof = await this.decideProofReview(user.id, proofId, input);
-    if (input.decision === 'approved') {
-      const assignment = await this.database.db.query.campaignPromoters.findFirst({ where: eq(campaignPromoters.id, proof.assignmentId) });
-      const campaign = assignment ? await this.campaign(assignment.campaignId) : undefined;
-      if (campaign) await this.autoPayout(proof.promoterId, campaign.unitPriceKobo, campaign.currency, proof.id).catch(error => this.logger.warn(`Payout after manual approval failed for proof ${proof.id}: ${error instanceof Error ? error.message : 'unknown error'}`));
-    }
-    return proof;
+    return this.decideProofReview(user.id, proofId, input);
   }
 
   private async decideProofReview(actorUserId: string | null, proofId: string, input: { decision: 'approved' | 'rejected'; reason?: string }) {
@@ -1434,12 +1284,13 @@ export class PlatformService {
   }
 
   async adminWithdrawals() {
-    return this.database.db.select({
+    const [rows, bankNames] = await Promise.all([this.database.db.select({
       id: withdrawals.id, amountKobo: withdrawals.amountKobo, netAmountKobo: withdrawals.netAmountKobo, currency: withdrawals.currency, status: withdrawals.status,
-      idempotencyKey: withdrawals.idempotencyKey, providerReference: withdrawals.providerReference, failureReason: withdrawals.failureReason, createdAt: withdrawals.createdAt, processedAt: withdrawals.processedAt,
-      provider: payoutAccounts.provider, destination: payoutAccounts.accountName, username: promoters.username, displayName: users.displayName,
+      providerReference: withdrawals.providerReference, failureReason: withdrawals.failureReason, createdAt: withdrawals.createdAt, processedAt: withdrawals.processedAt,
+      provider: payoutAccounts.provider, accountName: payoutAccounts.accountName, accountLast4: payoutAccounts.accountLast4, bankCode: payoutAccounts.bankCode, recipientCode: payoutAccounts.providerRecipientCode, username: promoters.username, displayName: users.displayName,
     }).from(withdrawals).innerJoin(payoutAccounts, eq(withdrawals.payoutAccountId, payoutAccounts.id)).innerJoin(promoters, eq(withdrawals.promoterId, promoters.id)).innerJoin(users, eq(promoters.userId, users.id))
-      .orderBy(desc(withdrawals.createdAt)).limit(1000);
+      .orderBy(desc(withdrawals.createdAt)).limit(1000), this.bankNames()]);
+    return rows.map(row => ({ ...row, bankName: bankNames.get(row.bankCode) ?? null }));
   }
 
   async adminLedger() {
@@ -1460,7 +1311,7 @@ export class PlatformService {
         const legs = entries.filter(entry => entry.transactionId === transaction.id);
         const total = (direction: 'debit' | 'credit') => legs.filter(leg => leg.direction === direction).reduce((sum, leg) => sum + leg.amountKobo, 0);
         const accountsOn = (direction: 'debit' | 'credit') => [...new Set(legs.filter(leg => leg.direction === direction).map(leg => leg.ownerType))];
-        return { id: transaction.id, createdAt: transaction.createdAt, type: transaction.type, reference: transaction.reference, status: transaction.status, currency: legs[0]?.currency ?? 'USD', amountKobo: total('credit'), from: accountsOn('debit'), to: accountsOn('credit'), balanced: total('credit') === total('debit') };
+        return { id: transaction.id, createdAt: transaction.createdAt, type: transaction.type, reference: transaction.reference, status: transaction.status, currency: legs[0]?.currency ?? CURRENCY, amountKobo: total('credit'), from: accountsOn('debit'), to: accountsOn('credit'), balanced: total('credit') === total('debit') };
       }),
     };
   }
@@ -1514,6 +1365,11 @@ export class PlatformService {
       source.table ? `table=${String(source.table)}` : '',
       source.column ? `column=${String(source.column)}` : '',
     ].filter(Boolean).join(' | ');
+  }
+
+  // Campaigns created in another currency cannot be charged through Paystack or funded from a naira wallet.
+  private assertNaira(campaign: typeof campaigns.$inferSelect) {
+    if (campaign.currency !== CURRENCY) throw new ConflictException('This campaign was not created in naira. Create a new campaign to fund it.');
   }
 
   private async businessFor(userId: string) {

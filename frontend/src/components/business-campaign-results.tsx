@@ -11,7 +11,7 @@ export type ResultsData = {
   fundedKobo: number;
   spentKobo: number;
   remainingKobo: number;
-  refund: { status: "none" | "pending" | "completed" | "failed"; amountKobo: number; destination: "paypal" | "wallet" | null; reference: string | null; error: string | null };
+  refund: { status: "none" | "pending" | "completed" | "failed"; amountKobo: number; destination: string | null; reference: string | null; error: string | null };
   slotsTaken: number;
   clicks: number;
   promoters: Array<{ id: string; status: string; targetQuantity: number; verifiedResults: number; joinedAt: string; username: string; displayName: string; clicks: number }>;
@@ -47,14 +47,14 @@ export function CampaignResults({ campaign, results, history, onChanged }: { cam
   const [closing, setClosing] = useState(false);
   const [, setError] = useErrorToast();
 
-  async function close(confirmation?: string) {
-    if (confirmation && !window.confirm(confirmation)) return;
+  async function close(confirmation: string) {
+    if (!window.confirm(confirmation)) return;
     setClosing(true);
     try {
       const response = await fetch(`${process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:4000/api/v1"}/business/campaigns/${campaign.id}/close`, { method: "POST", credentials: "include" });
       const body = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(body.message || "Could not end the campaign");
-      if (confirmation) toast.success("Campaign ended.");
+      toast.success("Campaign ended.");
       onChanged();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not end the campaign");
@@ -71,8 +71,7 @@ export function CampaignResults({ campaign, results, history, onChanged }: { cam
   const platforms = Array.isArray(targeting.platforms) ? targeting.platforms.map(String) : [];
   const pendingProofs = results.proofs.filter((proof) => ["submitted", "under_review"].includes(proof.status)).length;
   const { refund } = results;
-  const refundTo = refund.destination === "paypal" ? "PayPal" : "your Reelch wallet";
-  const retryable = refund.destination === "paypal" && ["pending", "failed"].includes(refund.status);
+  const refundTo = refund.destination === "wallet" ? "your Reelch wallet" : "the original payment method";
 
   return (
     <div className="mx-auto max-w-5xl space-y-5">
@@ -89,7 +88,7 @@ export function CampaignResults({ campaign, results, history, onChanged }: { cam
         <div className="mt-3 h-2 overflow-hidden rounded-full bg-white/10"><div className="h-full rounded-full bg-[#9cff57]" style={{ width: `${progress}%` }} /></div>
         {campaign.status === "live" && (
           <div className="mt-5 border-t border-white/10 pt-4">
-            <button onClick={() => close(`End this campaign? Promoters will stop submitting proof, and ${money(results.remainingKobo)} of unspent budget goes back to how you paid. This cannot be undone.`)} disabled={closing || pendingProofs > 0} className="inline-flex min-h-11 items-center gap-2 rounded-xl border border-white/20 px-4 text-sm font-bold text-white disabled:opacity-40">
+            <button onClick={() => close(`End this campaign? Promoters will stop submitting proof, and ${money(results.remainingKobo)} of unspent budget goes back to your Reelch wallet. This cannot be undone.`)} disabled={closing || pendingProofs > 0} className="inline-flex min-h-11 items-center gap-2 rounded-xl border border-white/20 px-4 text-sm font-bold text-white disabled:opacity-40">
               {closing ? <LoaderCircle className="size-4 animate-spin" /> : <RotateCcw className="size-4" />} End campaign and refund {money(results.remainingKobo)}
             </button>
             {pendingProofs > 0 && <p className="mt-2 text-xs text-white/50">{pendingProofs} submitted proof{pendingProofs === 1 ? " is" : "s are"} still being reviewed. You can end the campaign once {pendingProofs === 1 ? "it is" : "they are"} decided.</p>}
@@ -101,10 +100,9 @@ export function CampaignResults({ campaign, results, history, onChanged }: { cam
             {refund.status === "pending" && <p>{money(refund.amountKobo)} refund is on its way to {refundTo}.</p>}
             {refund.status === "failed" && <p>{money(refund.amountKobo)} refund did not go through. {refund.error}</p>}
             {refund.reference && <p className="mt-1 break-all text-xs font-medium opacity-70">Reference {refund.reference}</p>}
-            {retryable && <button onClick={() => close()} disabled={closing} className="mt-2 inline-flex min-h-9 items-center gap-2 rounded-lg bg-[#171811] px-3 text-xs font-bold text-white disabled:opacity-50">{closing && <LoaderCircle className="size-3 animate-spin" />}{refund.status === "failed" ? "Try again" : "Check refund"}</button>}
           </div>
         )}
-        {needsFunding && <Link href="/business/wallet" className="mt-5 inline-flex min-h-11 items-center gap-2 rounded-xl bg-[#ffc439] px-5 text-sm font-black text-[#111]">Fund campaign <ArrowRight className="size-4" /></Link>}
+        {needsFunding && <Link href="/business/wallet" className="mt-5 inline-flex min-h-11 items-center gap-2 rounded-xl bg-[#9cff57] px-5 text-sm font-black text-black">Fund campaign <ArrowRight className="size-4" /></Link>}
       </section>
 
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">

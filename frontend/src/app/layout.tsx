@@ -5,7 +5,7 @@ import { Toaster } from "@/components/toasts";
 export const metadata: Metadata = {
   title: "Reelch | Performance advertising that rewards results",
   description:
-    "Reelch connects businesses with promoters. Campaigns are funded with PayPal, AI verifies each post, and verified work is paid out to PayPal.",
+    "Reelch connects Nigerian businesses with everyday promoters. Campaigns are funded in naira, AI verifies each post, and promoters earn for verified work.",
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {

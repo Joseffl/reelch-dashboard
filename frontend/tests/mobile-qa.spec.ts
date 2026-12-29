@@ -27,7 +27,7 @@ test("signup fields avoid mobile focus zoom and its logo opens the landing page"
   await expect(page).toHaveURL(/\/$/);
 });
 
-test("public waitlist accepts multiple platforms, Other and an international phone without niches", async ({ page }) => {
+test("public waitlist accepts multiple platforms, Other and a Nigerian phone without niches", async ({ page }) => {
   let submitted: Record<string, unknown> | undefined;
   await page.route("**/api/v1/waitlist/promoters", async route => {
     submitted = route.request().postDataJSON();
@@ -52,12 +52,10 @@ test("public waitlist accepts multiple platforms, Other and an international pho
   await form.getByRole("checkbox", { name: "WhatsApp", exact: true }).check();
   await form.getByRole("textbox", { name: /WhatsApp number/ }).fill("08012345678");
   await form.getByRole("button", { name: "Continue" }).click();
-  await form.getByLabel("WhatsApp or phone country code", { exact: true }).selectOption("GH");
-  await form.getByRole("textbox", { name: /WhatsApp or phone/ }).fill("0241234567");
-  await form.locator("select[name=country]").selectOption("Ghana");
+  await form.getByRole("textbox", { name: /WhatsApp or phone/ }).fill("08031234567");
   await form.getByLabel("Audience size").fill("2500");
   await form.getByRole("button", { name: "Join waitlist" }).click();
   await expect(page.getByRole("heading", { name: "You’re on the list." })).toBeVisible();
-  expect(submitted).toMatchObject({ platforms: ["X", "Other", "WhatsApp"], otherPlatform: "Bluesky", phone: "+233241234567", profiles: [{ platform: "X", profileUrl: "https://x.com/example" }, { platform: "Other", profileUrl: "https://bsky.app/profile/example.test" }, { platform: "WhatsApp", phone: "+2348012345678" }], niches: [] });
+  expect(submitted).toMatchObject({ platforms: ["X", "Other", "WhatsApp"], otherPlatform: "Bluesky", phone: "+2348031234567", profiles: [{ platform: "X", profileUrl: "https://x.com/example" }, { platform: "Other", profileUrl: "https://bsky.app/profile/example.test" }, { platform: "WhatsApp", phone: "+2348012345678" }], niches: [] });
   await expect(page.getByRole("region", { name: "Notifications" }).getByRole("status")).toContainText("You’re on the Reelch waitlist");
 });

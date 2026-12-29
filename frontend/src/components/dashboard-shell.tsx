@@ -8,7 +8,7 @@ import type { ReactNode } from "react";
 import { useEffect, useRef, useState } from "react";
 import { DashboardSkeleton } from "@/components/loading-skeleton";
 import {
-  BadgeDollarSign,
+  Banknote,
   BarChart3,
   Bell,
   BriefcaseBusiness,
@@ -64,7 +64,7 @@ const icons: Record<IconName, LucideIcon> = {
   promoters: UsersRound,
   wallet: WalletCards,
   discover: Compass,
-  earnings: BadgeDollarSign,
+  earnings: Banknote,
   verification: FileCheck2,
   ledger: CreditCard,
   performance: TrendingUp,

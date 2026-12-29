@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import { decideProof, firstProofDeadline, resubmitDeadline, sanitizeAssessment, type AiProofAssessment, type ProofDecisionInput } from './proof-review.js';
-import { fromPaypalValue, toPaypalValue } from './paypal.service.js';
 
 const passing: AiProofAssessment = {
   summary: 'Post promotes the campaign', contentMatch: 94,
@@ -80,13 +79,5 @@ describe('AI output sanitizing', () => {
     expect(sanitizeAssessment('nonsense')).toMatchObject({ contentMatch: 0, fraudRisk: 'high', recommendation: 'review', requirements: [] });
     const coerced = sanitizeAssessment({ contentMatch: 150, fraudRisk: 'none', recommendation: 'pay me', requirements: [{ label: 'x', status: 'maybe' }], extracted: { views: -5, handle: '@ada' } });
     expect(coerced).toMatchObject({ contentMatch: 100, fraudRisk: 'high', recommendation: 'review', requirements: [{ status: 'unverified' }], extracted: { handle: 'ada', views: undefined } });
-  });
-});
-
-describe('PayPal amounts', () => {
-  it('converts between minor units and PayPal decimal strings', () => {
-    expect(toPaypalValue(250)).toBe('2.50');
-    expect(toPaypalValue(100_000)).toBe('1000.00');
-    expect(fromPaypalValue('19.99')).toBe(1999);
   });
 });

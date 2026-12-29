@@ -14,7 +14,7 @@ export default async function PromoterSection({ params }: { params: Promise<{ se
   if (section === "discover") return <DashboardShell {...workspaceCopy.promoter} title="Discover campaigns" description="Browse funded opportunities and join campaigns that fit your audience."><DiscoverCampaigns /></DashboardShell>;
   if (section === "campaigns") return <DashboardShell {...workspaceCopy.promoter} title="My campaigns" description="Track joined campaigns, targets, and your unique referral links."><PromoterMyCampaigns /></DashboardShell>;
   if (section === "proofs") return <DashboardShell {...workspaceCopy.promoter} title="Proof submissions"><PromoterProofs /></DashboardShell>;
-  if (section === "earnings" || section === "withdrawals") return <DashboardShell {...workspaceCopy.promoter} title="Earnings" description="Verified earnings and PayPal payouts."><PromoterEarnings /></DashboardShell>;
+  if (section === "earnings" || section === "withdrawals") return <DashboardShell {...workspaceCopy.promoter} title="Earnings" description="Verified earnings and withdrawals to your bank account."><PromoterEarnings /></DashboardShell>;
   if (section === "profile") return <DashboardShell {...workspaceCopy.promoter} title="Profile" description="Manage your account profile."><ProfilePage /></DashboardShell>;
   return <DashboardShell {...workspaceCopy.promoter} title="Notifications" description="Updates about your campaigns, proofs and payouts."><NotificationsPage role="promoter" /></DashboardShell>;
 }

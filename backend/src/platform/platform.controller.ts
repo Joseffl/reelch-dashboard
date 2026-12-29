@@ -6,15 +6,10 @@ import { Public, Roles } from '../auth/auth.decorators.js';
 import type { AuthenticatedRequest } from '../auth/auth.types.js';
 import { PlatformService } from './platform.service.js';
 import { JobsService } from '../jobs/jobs.service.js';
-import { PaypalService } from './paypal.service.js';
 
 @Controller()
 export class PlatformController {
-  constructor(@Inject(PlatformService) private readonly platform: PlatformService, @Inject(JobsService) private readonly jobs: JobsService, @Inject(PaypalService) private readonly paypal: PaypalService) {}
-
-  @Public()
-  @Get('platform/config')
-  publicConfig() { return this.platform.publicConfig(); }
+  constructor(@Inject(PlatformService) private readonly platform: PlatformService, @Inject(JobsService) private readonly jobs: JobsService) {}
 
   @Roles('admin')
   @Get('admin/administrators')
@@ -205,8 +200,8 @@ export class PlatformController {
   disconnectTiktok(@Req() req: AuthenticatedRequest) { return this.platform.disconnectTiktok(req.user); }
 
   @Roles('promoter')
-  @Post('promoter/payout-accounts/paypal')
-  setPaypalPayoutAccount(@Req() req: AuthenticatedRequest, @Body() body: { email: string }) { return this.platform.setPaypalPayoutAccount(req.user, body); }
+  @Get('promoter/payout-banks')
+  payoutBanks() { return this.platform.payoutBanks(); }
 
   @Roles('promoter')
   @Post('promoter/payout-accounts')
@@ -231,14 +226,6 @@ export class PlatformController {
   @Roles('admin')
   @Get('admin/ledger')
   adminLedger() { return this.platform.adminLedger(); }
-
-  @Roles('admin')
-  @Post('admin/withdrawals/:id/paypal-payout')
-  sendPaypalPayout(@Req() req: AuthenticatedRequest, @Param('id') id: string) { return this.platform.sendPaypalPayout(id, req.user.id); }
-
-  @Roles('admin')
-  @Post('admin/withdrawals/:id/sync')
-  syncWithdrawal(@Param('id') id: string) { return this.platform.syncPaypalPayout(id); }
 
   @Roles('admin')
   @Post('admin/withdrawals/:id/process')
@@ -320,15 +307,6 @@ export class PlatformController {
     const valid = received.length === expected.length && timingSafeEqual(received, Buffer.from(expected));
     if (!valid) throw new UnauthorizedException('Valid webhook signature required');
     return this.platform.recordConversion(body);
-  }
-
-  @Public()
-  @Post('webhooks/paypal')
-  @HttpCode(200)
-  async paypalWebhook(@Req() req: RawBodyRequest<Request>, @Headers() headers: Record<string, string | undefined>, @Body() body: Parameters<PlatformService['processPaypalWebhook']>[0]) {
-    const raw = req.rawBody;
-    if (!raw || !(await this.paypal.verifyWebhook(headers, JSON.parse(raw.toString('utf8'))))) throw new UnauthorizedException('Valid PayPal signature required');
-    return this.platform.processPaypalWebhook(body, createHash('sha256').update(raw).digest('hex'));
   }
 
   @Public()

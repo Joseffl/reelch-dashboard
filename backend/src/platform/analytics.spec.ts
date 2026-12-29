@@ -3,7 +3,7 @@ import { summarizeAnalytics, verifiedViews, type AnalyticsCampaign, type Analyti
 
 const now = new Date('2026-11-10T12:00:00Z');
 const campaign = (id: string, spentKobo: number, overrides: Partial<AnalyticsCampaign> = {}): AnalyticsCampaign => ({
-  id, title: `Campaign ${id}`, status: 'live', currency: 'USD', unitPriceKobo: 2500, targetQuantity: 20, fundedKobo: 50000, spentKobo, createdAt: now, ...overrides,
+  id, title: `Campaign ${id}`, status: 'live', currency: 'NGN', unitPriceKobo: 2500, targetQuantity: 20, fundedKobo: 50000, spentKobo, createdAt: now, ...overrides,
 });
 const proof = (campaignId: string, platform: string, views: number, overrides: Partial<AnalyticsProof> = {}): AnalyticsProof => ({
   campaignId, platform, status: 'approved', createdAt: now, claimedViews: views, aiViews: views, metricViews: null, aiDecision: 'auto_approve', fraudRisk: 'low', ...overrides,

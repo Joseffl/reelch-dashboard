@@ -13,6 +13,7 @@ import { JobsService, WELCOME_QUEUE, CLEANUP_QUEUE, PAYSTACK_QUEUE, EMAIL_QUEUE 
 import { EmailService } from './email/email.service.js';
 import { JobHandlersService } from './jobs/job-handlers.service.js';
 import { PlatformService } from './platform/platform.service.js';
+import type { AuthenticatedUser } from './auth/auth.types.js';
 import { PaystackService } from './platform/paystack.service.js';
 
 // Explicit opt-in only. Never loads backend/.env or connects to the hosted DB.
@@ -144,6 +145,66 @@ describe.skipIf(!testUrl)('launch integration (isolated PostgreSQL)', () => {
     expect((await database.executeSql('SELECT status, attempts FROM inbound_webhook_events WHERE id=$1', [receipts.rows[0].id])).rows[0]).toEqual({ status: 'processed', attempts: 6 });
     await consumer.cancel(PAYSTACK_QUEUE, queued.rows[0].id);
   });
+
+  it('runs a naira campaign from Paystack funding to a bank withdrawal and wallet refund', async () => {
+    const platform = app.get(PlatformService); const paystack = app.get(PaystackService);
+    const signUp = async (role: 'business' | 'promoter', name: string) => {
+      const response = await request(app.getHttpServer()).post('/api/v1/auth/register').send({ email: `${name}-${run}@example.test`, password: 'Strong-test-password42', displayName: name, role });
+      expect(response.status).toBe(201);
+      return { id: response.body.user.id as string, roles: [role] } as unknown as AuthenticatedUser;
+    };
+    const owner = await signUp('business', 'owner'); const ada = await signUp('promoter', 'ada'); const bola = await signUp('promoter', 'bola');
+    await database.executeSql("UPDATE businesses SET verification_status='approved' WHERE owner_user_id=$1", [owner.id]);
+    await database.executeSql(`UPDATE promoters SET verification_status='approved', niches='["Food"]'::jsonb, city='Lagos' WHERE user_id=ANY($1::uuid[])`, [[ada.id, bola.id]]);
+
+    const brief = { title: 'Jollof week', description: 'Share it', unitPriceKobo: 150_000, targetQuantity: 3, destinationUrl: 'https://example.test', targeting: { category: 'Food', location: 'Lagos', platforms: ['tiktok'] } };
+    await expect(platform.createCampaign(owner, { ...brief, targeting: { ...brief.targeting, location: 'United States' } })).rejects.toThrow('valid promoter location');
+    const campaign = await platform.createCampaign(owner, brief);
+    expect(campaign).toMatchObject({ currency: 'NGN', budgetKobo: 450_000, targeting: { country: 'Nigeria' } });
+    await database.executeSql("UPDATE campaigns SET status='funding_required' WHERE id=$1", [campaign.id]);
+
+    const reference = `fund-${run}`; const charge = { reference, status: 'success', amount: 450_000, currency: 'NGN' };
+    const initialize = vi.spyOn(paystack, 'initialize').mockResolvedValue({ reference, access_code: 'code', authorization_url: 'https://checkout.example.test' });
+    const verify = vi.spyOn(paystack, 'verify').mockResolvedValueOnce({ ...charge, amount: 100 }).mockResolvedValue(charge);
+    await database.executeSql("UPDATE campaigns SET currency='USD' WHERE id=$1", [campaign.id]);
+    await expect(platform.initializeCampaignFunding(owner, campaign.id)).rejects.toThrow('not created in naira');
+    await database.executeSql("UPDATE campaigns SET currency='NGN' WHERE id=$1", [campaign.id]);
+    expect(await platform.initializeCampaignFunding(owner, campaign.id)).toMatchObject({ provider: 'paystack', currency: 'NGN' });
+    await expect(platform.verifyCampaignFunding(owner, campaign.id, reference)).rejects.toThrow('required amount');
+    expect(await platform.verifyCampaignFunding(owner, campaign.id, reference)).toMatchObject({ status: 'live' });
+
+    const { assignment } = await platform.joinCampaign(ada, campaign.id);
+    const proof = await database.executeSql("INSERT INTO proof_submissions (assignment_id, promoter_id, platform) VALUES ($1,$2,'tiktok') RETURNING id", [assignment.id, assignment.promoterId]);
+    await platform.reviewProof(owner, proof.rows[0].id, { decision: 'approved' });
+    expect(await platform.promoterEarnings(ada)).toMatchObject({ availableKobo: 150_000, currency: 'NGN', payoutAccount: null });
+
+    const banks = vi.spyOn(paystack, 'listBanks').mockResolvedValue([{ id: 1, name: 'Test Bank', code: '058' }]);
+    const resolve = vi.spyOn(paystack, 'resolveAccount').mockResolvedValue({ account_number: '0123456789', account_name: 'ADA TEST' });
+    const recipient = vi.spyOn(paystack, 'createTransferRecipient').mockResolvedValue(`RCP_${run}`);
+    await expect(platform.addPayoutAccount(ada, { bankCode: '058', accountNumber: '123' })).rejects.toThrow('10-digit');
+    await expect(platform.addPayoutAccount(ada, { bankCode: 'nope', accountNumber: '0123456789' })).rejects.toThrow('Select your bank');
+    const account = await platform.addPayoutAccount(ada, { bankCode: '058', accountNumber: '0123456789' });
+    expect(account).toMatchObject({ accountName: 'ADA TEST', accountLast4: '6789', bankName: 'Test Bank' });
+    expect((await platform.addPayoutAccount(ada, { bankCode: '058', accountNumber: '0123456789' })).id).toBe(account.id);
+    await expect(platform.addPayoutAccount(bola, { bankCode: '058', accountNumber: '0123456789' })).rejects.toThrow('another promoter');
+
+    await expect(platform.requestWithdrawal(ada, { payoutAccountId: account.id, amountKobo: 99_999 }, `low-${run}`)).rejects.toThrow('₦1,000');
+    const first = await platform.requestWithdrawal(ada, { payoutAccountId: account.id, amountKobo: 150_000 }, `first-${run}`);
+    expect(first).toMatchObject({ status: 'requested', currency: 'NGN' });
+    expect((await platform.promoterEarnings(ada)).availableKobo).toBe(0);
+    await expect(platform.requestWithdrawal(ada, { payoutAccountId: account.id, amountKobo: 150_000 }, `again-${run}`)).rejects.toThrow('Insufficient');
+    await platform.processWithdrawal(owner, first.id, { outcome: 'failed', reason: 'Bank declined' });
+    expect((await platform.promoterEarnings(ada)).availableKobo).toBe(150_000);
+    const second = await platform.requestWithdrawal(ada, { payoutAccountId: account.id, amountKobo: 150_000 }, `second-${run}`);
+    await platform.processWithdrawal(owner, second.id, { outcome: 'paid', providerReference: 'TRF_test' });
+    expect((await platform.adminWithdrawals()).find(row => row.id === second.id)).toMatchObject({ status: 'paid', bankName: 'Test Bank', accountLast4: '6789', recipientCode: `RCP_${run}` });
+
+    await platform.closeCampaign(owner, campaign.id);
+    expect((await platform.businessWallet(owner)).balanceKobo).toBe(300_000);
+    expect((await platform.businessCampaignDetail(owner, campaign.id)).results.refund).toMatchObject({ status: 'completed', destination: 'wallet', amountKobo: 300_000 });
+    expect((await platform.adminLedger()).unbalancedTransactions).toBe(0);
+    for (const spy of [initialize, verify, banks, resolve, recipient]) spy.mockRestore();
+  }, 30_000);
 
   it('queues waitlist/account emails atomically and retries Resend without duplicate sends', async () => {
     vi.stubEnv('EMAIL_ENABLED', 'true'); vi.stubEnv('RESEND_API_KEY', 'mock-resend-key');

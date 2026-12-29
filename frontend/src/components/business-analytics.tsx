@@ -24,8 +24,8 @@ const platformColor: Record<string, string> = { tiktok: "#2a78d6", instagram: "#
 const platformOrder = ["tiktok", "instagram", "x", "whatsapp"];
 const platformLabel: Record<string, string> = { tiktok: "TikTok", instagram: "Instagram", x: "X", whatsapp: "WhatsApp" };
 const brand = "#6558ff";
-const number = (value: number) => value.toLocaleString("en-US");
-const compact = (value: number) => new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 }).format(value);
+const number = (value: number) => value.toLocaleString("en-NG");
+const compact = (value: number) => new Intl.NumberFormat("en-NG", { notation: "compact", maximumFractionDigits: 1 }).format(value);
 const starters = ["Which campaign is performing best?", "Which platform brings in the most views?", "What am I paying per 1,000 views?"];
 
 export function BusinessAnalytics() {
@@ -57,7 +57,7 @@ export function BusinessAnalytics() {
             slices={platformSlices(data.byPlatform, row => row.spentKobo)} format={value => money(value)} />
         </div>
         <div className="grid gap-6 lg:grid-cols-2">
-          <PieCard title="Your budget" subtitle="Everything you funded with PayPal" total={money(data.totals.fundedKobo)} totalLabel="funded"
+          <PieCard title="Your budget" subtitle="Everything you funded" total={money(data.totals.fundedKobo)} totalLabel="funded"
             slices={[
               { key: "paid", label: "Paid out", value: data.totals.spentKobo, color: brand },
               { key: "escrow", label: "In escrow", value: data.totals.escrowKobo ?? Math.max(0, data.totals.fundedKobo - data.totals.spentKobo), color: "#a59dff" },
@@ -193,7 +193,7 @@ function Timeline({ rows }: { rows: Analytics["timeline"] }) {
   const [hover, setHover] = useState<number | null>(null);
   const max = Math.max(1, ...rows.map(row => row.views));
   const ticks = [max, max / 2, 0];
-  const label = (date: string) => new Date(`${date}T00:00:00Z`).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+  const label = (date: string) => new Date(`${date}T00:00:00Z`).toLocaleDateString("en-NG", { month: "short", day: "numeric", timeZone: "UTC" });
   return <Card title="Verified views, last 14 days" subtitle="By the day each proof was submitted">
     <div className="relative flex gap-3">
       <div className="flex h-44 flex-col justify-between text-right text-[11px] tabular-nums text-black/40">{ticks.map(tick => <span key={tick}>{compact(tick)}</span>)}</div>

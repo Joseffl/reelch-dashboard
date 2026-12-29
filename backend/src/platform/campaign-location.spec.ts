@@ -1,26 +1,18 @@
 import { describe, expect, it } from 'vitest';
-import { campaignCountry, campaignLocationAllows, campaignLocations } from './campaign-location.js';
+import { campaignLocationAllows, campaignLocations } from './campaign-location.js';
 
 describe('campaign locations', () => {
-  it('lets anyone join campaigns open everywhere, including older Nigeria-wide campaigns', () => {
-    expect(campaignLocationAllows('Anywhere', { country: 'Germany' })).toBe(true);
-    expect(campaignLocationAllows('Anywhere in Nigeria', { country: 'United States' })).toBe(true);
-    expect(campaignLocationAllows(undefined, {})).toBe(true);
+  it('opens nationwide campaigns to every promoter', () => {
+    for (const location of ['Anywhere in Nigeria', 'Anywhere', 'Nigeria', undefined]) expect(campaignLocationAllows(location, {})).toBe(true);
   });
-  it('matches country campaigns against the promoter country', () => {
-    expect(campaignLocationAllows('United States', { country: 'United States' })).toBe(true);
-    expect(campaignLocationAllows('United States', { country: 'us' })).toBe(true);
-    expect(campaignLocationAllows('United States', { country: 'Canada' })).toBe(false);
-    expect(campaignLocationAllows('Nigeria', { country: 'NG' })).toBe(true);
+  it('matches state campaigns against the promoter location', () => {
+    expect(campaignLocationAllows('Lagos', { city: 'lagos' })).toBe(true);
+    expect(campaignLocationAllows('Lagos', { city: 'Kano' })).toBe(false);
+    expect(campaignLocationAllows('Lagos', {})).toBe(false);
   });
-  it('keeps older state-level campaigns matching on city', () => {
-    expect(campaignLocationAllows('Lagos', { country: 'Nigeria', city: 'Lagos' })).toBe(true);
-    expect(campaignLocationAllows('Lagos', { country: 'Nigeria', city: 'Abuja' })).toBe(false);
-  });
-  it('records the country a campaign targets', () => {
-    expect(campaignCountry('United Kingdom')).toBe('United Kingdom');
-    expect(campaignCountry('Lagos')).toBe('Nigeria');
-    expect(campaignCountry('Anywhere')).toBeUndefined();
-    expect(campaignLocations.has('Anywhere') && campaignLocations.has('Kano')).toBe(true);
+  it('offers the 36 states, the FCT and a nationwide option only', () => {
+    expect(campaignLocations.size).toBe(38);
+    expect(campaignLocations.has('Kano') && campaignLocations.has('Federal Capital Territory')).toBe(true);
+    expect(campaignLocations.has('United States')).toBe(false);
   });
 });

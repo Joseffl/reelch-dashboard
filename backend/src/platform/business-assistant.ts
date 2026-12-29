@@ -29,7 +29,7 @@ Keep the answer under 90 words, friendly and plain. Highlights are the 1 to 4 ke
 
 export function formatMoney(kobo: number | null | undefined, currency: string) {
   if (kobo == null) return 'n/a';
-  return new Intl.NumberFormat('en-US', { style: 'currency', currency, maximumFractionDigits: 2 }).format(kobo / 100);
+  return new Intl.NumberFormat('en-NG', { style: 'currency', currency, maximumFractionDigits: 2 }).format(kobo / 100);
 }
 
 export function assistantContext(businessName: string, analytics: BusinessAnalytics, briefs: Array<{ id: string; title: string; status: string; rewardKobo: number; platforms: string[]; hashtag?: string; location?: string }>) {

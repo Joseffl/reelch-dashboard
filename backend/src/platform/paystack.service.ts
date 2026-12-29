@@ -4,10 +4,13 @@ type PaystackResponse<T> = { status: boolean; message: string; data: T };
 export type PaystackVerification = { status: string; reference: string; amount: number; currency: string; paid_at?: string | null; metadata?: Record<string, unknown> | string; channel?: string; gateway_response?: string; customer?: { customer_code?: string } };
 export type PaystackCustomer = { id: number; customer_code: string; email: string };
 export type PaystackDedicatedAccount = { id: number; account_name: string; account_number: string; currency: string; bank: { name: string; slug: string }; customer: PaystackCustomer };
+export type PaystackBank = { id: number; name: string; code: string };
 
 @Injectable()
 export class PaystackService {
   private readonly logger = new Logger(PaystackService.name);
+
+  private banks?: { value: PaystackBank[]; expiresAt: number };
 
   private get secretKey() {
     const key = process.env.PAYSTACK_SECRET_KEY?.trim();
@@ -42,6 +45,27 @@ export class PaystackService {
     const response = await this.request<PaystackResponse<PaystackDedicatedAccount>>('/dedicated_account', { method: 'POST', body: JSON.stringify({ customer: customerCode, preferred_bank: preferredBank }) });
     if (!response.status || !response.data?.account_number) throw new BadGatewayException(response.message || 'Paystack could not create the account number');
     return response.data;
+  }
+  // The list rarely changes, so each instance keeps it for a day.
+  async listBanks() {
+    if (this.banks && this.banks.expiresAt > Date.now()) return this.banks.value;
+    const response = await this.request<PaystackResponse<Array<PaystackBank & { currency: string; active: boolean }>>>('/bank?country=nigeria', { method: 'GET' });
+    if (!response.status || !Array.isArray(response.data)) throw new BadGatewayException(response.message || 'Paystack could not list banks');
+    const value = response.data.filter(bank => bank.currency === 'NGN' && bank.active).map(({ id, name, code }) => ({ id, name, code })).sort((a, b) => a.name.localeCompare(b.name));
+    this.banks = { value, expiresAt: Date.now() + 24 * 3_600_000 };
+    return value;
+  }
+  async resolveAccount(input: { accountNumber: string; bankCode: string }) {
+    const query = new URLSearchParams({ account_number: input.accountNumber, bank_code: input.bankCode });
+    const response = await this.request<PaystackResponse<{ account_number: string; account_name: string }>>(`/bank/resolve?${query}`, { method: 'GET' });
+    if (!response.status || !response.data?.account_name) throw new BadGatewayException(response.message || 'Paystack could not confirm this account');
+    return response.data;
+  }
+  // Paystack returns the existing recipient when the same account is added again.
+  async createTransferRecipient(input: { name: string; accountNumber: string; bankCode: string }) {
+    const response = await this.request<PaystackResponse<{ recipient_code: string }>>('/transferrecipient', { method: 'POST', body: JSON.stringify({ type: 'nuban', name: input.name, account_number: input.accountNumber, bank_code: input.bankCode, currency: 'NGN' }) });
+    if (!response.status || !response.data?.recipient_code) throw new BadGatewayException(response.message || 'Paystack could not save this account');
+    return response.data.recipient_code;
   }
   private async request<T>(path: string, init: RequestInit): Promise<T> {
     let response: Response;
